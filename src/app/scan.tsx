@@ -1,28 +1,35 @@
-
-import { Ionicons } from '@expo/vector-icons';
-import { CameraView, useCameraPermissions, type CameraType } from 'expo-camera';
-import { useRouter } from 'expo-router';
-import { File } from 'expo-file-system';
-import { useEffect, useRef, useState } from 'react';
+import { Ionicons } from "@expo/vector-icons";
+import { CameraView, useCameraPermissions, type CameraType } from "expo-camera";
+import { useRouter } from "expo-router";
+import { File } from "expo-file-system";
+import { useEffect, useRef, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   ActivityIndicator,
   Alert,
   Animated,
   Easing,
   Image,
+  Modal,
   Pressable,
   StatusBar,
   StyleSheet,
   Text,
   View,
   type LayoutChangeEvent,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+} from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 
-const LOGO_ICON = require('../../assets/images/icon.png');
+const LOGO_ICON = require("../../assets/images/icon.png");
 
-// Replace this example IP with your Mac's actual IP address.
-const YOLO_API_URL = 'http://192.168.1.11:8000/predict';
+// Replace with your Mac's current LAN IP if it changes.
+const YOLO_API_URL = 'http://192.168.1.12:8000/predict';
+
+// Initial threshold. Tune using validation results.
+const MIN_CONFIDENCE = 0.5;
+
+// Request timeout to prevent an indefinitely stuck scan.
+const REQUEST_TIMEOUT_MS = 45000;
 
 type WasteDetection = {
   label: string;
@@ -36,63 +43,209 @@ type WasteAnalysis = {
   label: string;
   confidence: number;
   detections: WasteDetection[];
+  image_width?: number;
+  image_height?: number;
 };
 
 const COLORS = {
-  background: '#DCEDFC',
-  navy: '#1A1A8C',
-  white: '#FFFFFF',
-  scanTint: 'rgba(26, 26, 140, 0.22)',
-  scanLine: '#7FE0FF',
+  background: "#DCEDFC",
+  navy: "#1A1A8C",
+  white: "#FFFFFF",
+  scanTint: "rgba(26, 26, 140, 0.22)",
+  scanLine: "#7FE0FF",
 };
 
+function isValidDetection(detection: WasteDetection): boolean {
+  return (
+    typeof detection.label === "string" &&
+    detection.label.trim().length > 0 &&
+    Number.isFinite(detection.confidence) &&
+    detection.confidence >= 0 &&
+    detection.confidence <= 1
+  );
+}
 
-async function analyzeWaste(photoUri?: string): Promise<WasteAnalysis> {
+
+async function analyzeWaste(
+  photoUri?: string
+): Promise<WasteAnalysis> {
   if (!photoUri) {
-    throw new Error('No photo was captured.');
+    throw new Error('No photo was captured. Please try again.');
   }
 
-  // Create a proper file object from the camera photo.
   const photoFile = new File(photoUri);
-
   const formData = new FormData();
   formData.append('file', photoFile);
 
-  const response = await fetch(YOLO_API_URL, {
-    method: 'POST',
-    body: formData,
-  });
+  const controller = new AbortController();
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(
-      `YOLO API error (${response.status}): ${errorText}`
-    );
+  const timeoutId = setTimeout(
+    () => controller.abort(),
+    REQUEST_TIMEOUT_MS
+  );
+
+  try {
+    console.log('Sending scan request to:', YOLO_API_URL);
+
+    const response = await fetch(YOLO_API_URL, {
+      method: 'POST',
+      body: formData,
+      signal: controller.signal,
+    });
+
+    console.log('YOLO response status:', response.status);
+
+    if (!response.ok) {
+      let errorMessage = `Server error (${response.status}).`;
+
+      try {
+        const errorData = await response.json();
+
+        if (typeof errorData.detail === 'string') {
+          errorMessage = errorData.detail;
+        }
+      } catch {
+        // Keep the default error message if the response
+        // is not valid JSON.
+      }
+
+      throw new Error(errorMessage);
+    }
+
+    const result = (await response.json()) as WasteAnalysis;
+
+    console.log('YOLO prediction response:', result);
+
+    if (
+      result.success !== true ||
+      !Array.isArray(result.detections)
+    ) {
+      throw new Error(
+        'The server returned an invalid prediction response.'
+      );
+    }
+
+    return result;
+  } catch (error) {
+    console.error('YOLO request error:', error);
+
+    if (
+      error instanceof Error &&
+      error.name === 'AbortError'
+    ) {
+      throw new Error(
+        'Scanning took too long. Check your connection and try again.'
+      );
+    }
+
+    if (error instanceof TypeError) {
+      throw new Error(
+        'Cannot connect to the YOLO server. Check your network connection and server address.'
+      );
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  const result = (await response.json()) as WasteAnalysis;
-
-  if (!result.success) {
-    throw new Error('The model could not analyze the photo.');
-  }
-
-  return result;
 }
+
 
 export default function ScanScreen() {
   const router = useRouter();
   const cameraRef = useRef<CameraView>(null);
+
   const [permission, requestPermission] = useCameraPermissions();
 
-  const [facing, setFacing] = useState<CameraType>('back');
+  const [facing, setFacing] = useState<CameraType>("back");
+
   const [flashOn, setFlashOn] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [camHeight, setCamHeight] = useState(0);
+  const [walkthroughVisible, setWalkthroughVisible] = useState(false);
+  const [walkthroughStep, setWalkthroughStep] = useState(0);
 
   const scanAnim = useRef(new Animated.Value(0)).current;
 
-  // Moving scan line while scanning
+  const walkthroughSteps = [
+    {
+      title: "Welcome to Maxica Scan",
+      description:
+        "This quick guide will show you how to scan a waste item and get the best result.",
+      icon: "scan-outline" as const,
+    },
+    {
+      title: "Position your item",
+      description:
+        "Place only one waste item in the camera frame. Keep the whole item visible and use a plain background when possible.",
+      icon: "camera-outline" as const,
+    },
+    {
+      title: "Check the lighting",
+      description:
+        "Use a bright, well-lit area and avoid shadows or glare. Hold your phone steady and make sure the item is in focus.",
+      icon: "sunny-outline" as const,
+    },
+    {
+      title: "Capture and scan",
+      description:
+        "Tap the large button at the bottom to take a photo. Wait while Maxica analyzes the image, then review the detected category and guidance.",
+      icon: "scan-circle-outline" as const,
+    },
+  ];
+
   useEffect(() => {
+    let active = true;
+
+    const checkFirstScan = async () => {
+      try {
+        const hasSeenWalkthrough = await AsyncStorage.getItem(
+          "maxica_scan_walkthrough_seen"
+        );
+        if (active && hasSeenWalkthrough !== "true") {
+          setWalkthroughVisible(true);
+        }
+      } catch (error) {
+        // If local storage is unavailable, still show the first-time guide.
+        if (active) setWalkthroughVisible(true);
+      }
+    };
+
+    checkFirstScan();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const finishWalkthrough = async () => {
+    setWalkthroughVisible(false);
+    setWalkthroughStep(0);
+    try {
+      await AsyncStorage.setItem("maxica_scan_walkthrough_seen", "true");
+    } catch (error) {
+      console.warn("Could not save scan walkthrough status:", error);
+    }
+  };
+
+  const goToNextWalkthroughStep = () => {
+    if (walkthroughStep < walkthroughSteps.length - 1) {
+      setWalkthroughStep((step) => step + 1);
+    } else {
+      void finishWalkthrough();
+    }
+  };
+
+  const goToPreviousWalkthroughStep = () => {
+    setWalkthroughStep((step) => Math.max(0, step - 1));
+  };
+
+  // Animated scan line.
+  useEffect(() => {
+    if (!scanning) {
+      scanAnim.setValue(0);
+      return;
+    }
+
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(scanAnim, {
@@ -107,31 +260,33 @@ export default function ScanScreen() {
           easing: Easing.inOut(Easing.ease),
           useNativeDriver: true,
         }),
-      ])
+      ]),
     );
 
-    if (scanning) {
-      loop.start();
-    } else {
-      scanAnim.setValue(0);
-    }
+    loop.start();
 
     return () => loop.stop();
   }, [scanning, scanAnim]);
 
-  const onCameraLayout = (e: LayoutChangeEvent) => {
-    setCamHeight(e.nativeEvent.layout.height);
+  const onCameraLayout = (event: LayoutChangeEvent) => {
+    setCamHeight(event.nativeEvent.layout.height);
   };
 
   const toggleFacing = () => {
     if (scanning) return;
-    if (facing === 'back') setFlashOn(false);
-    setFacing(facing === 'back' ? 'front' : 'back');
+
+    if (facing === "back") {
+      setFlashOn(false);
+      setFacing("front");
+    } else {
+      setFacing("back");
+    }
   };
 
   const toggleFlash = () => {
-    if (scanning || facing === 'front') return;
-    setFlashOn((on) => !on);
+    if (scanning || facing === "front") return;
+
+    setFlashOn((previous) => !previous);
   };
 
   const handleCapture = async () => {
@@ -140,58 +295,75 @@ export default function ScanScreen() {
     setScanning(true);
 
     try {
+      // Capture a higher-quality image.
       const photo = await cameraRef.current.takePictureAsync({
-        quality: 0.7,
+        quality: 1,
       });
 
-      const result = await analyzeWaste(photo?.uri);
+      if (!photo?.uri) {
+        throw new Error("The camera could not capture an image.");
+      }
 
-      if (result.detections.length === 0) {
+      const result = await analyzeWaste(photo.uri);
+
+      // Validate the individual predictions.
+      const validDetections = result.detections
+        .filter(isValidDetection)
+        .sort((a, b) => b.confidence - a.confidence);
+
+      if (validDetections.length === 0) {
         Alert.alert(
-          'No waste detected',
-          'The model could not identify an item in this photo. Try again with better lighting and the item clearly visible.'
+          "No item detected",
+          "The model could not identify an item. Try placing the item clearly in the frame, improving the lighting, and taking another photo.",
+          [{ text: "Try again" }],
         );
+
         return;
       }
 
-      const confidencePercent = Math.round(result.confidence * 100);
+      const bestDetection = validDetections[0];
 
-      const otherDetections = result.detections
-        .slice(1, 5)
-        .map(
-          (item) =>
-            `• ${item.label} (${Math.round(item.confidence * 100)}%)`
+      // Show uncertain results without presenting them
+      // as confirmed classifications.
+      if (bestDetection.confidence < MIN_CONFIDENCE) {
+        Alert.alert(
+          "Uncertain result",
+          `Possible item: ${bestDetection.label}\n` +
+            `Model confidence: ${Math.round(
+              bestDetection.confidence * 100,
+            )}%\n\n` +
+            "This result may be incorrect. Try moving closer, improving the lighting, or taking a clearer photo.",
+          [{ text: "Scan again" }],
         );
 
-      const message = [
-        `Detected: ${result.label}`,
-        `Confidence: ${confidencePercent}%`,
-        ...(otherDetections.length
-          ? ['', 'Other detections:', ...otherDetections]
-          : []),
-      ].join('\n');
+        return;
+      }
 
-      Alert.alert('Scan complete', message);
-    } catch (error) {
-      console.error('Waste scan error:', error);
-
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Something went wrong. Please try again.';
-
-      Alert.alert(
-        'Scan failed',
-        `${message}\n\nCheck that the YOLO server is running and your phone can reach your Mac.`
-      );
+      // Open the result page and pass the captured photo,
+      // detected waste label, and model confidence.
+router.push({
+  pathname: "/result" as any,
+  params: {
+    imageUri: photo.uri,
+    label: bestDetection.label,
+    confidence: String(bestDetection.confidence),
+  },
+});
     } finally {
       setScanning(false);
     }
   };
 
-  // ---- Permission states ----
+  // --------------------------------------------------
+  // Camera permission states
+  // --------------------------------------------------
+
   if (!permission) {
-    return <View style={styles.container} />;
+    return (
+      <View style={styles.container}>
+        <ActivityIndicator color={COLORS.navy} />
+      </View>
+    );
   }
 
   if (!permission.granted) {
@@ -200,6 +372,7 @@ export default function ScanScreen() {
         <Text style={styles.permissionText}>
           Maxica needs camera access to scan waste items.
         </Text>
+
         <Pressable
           style={styles.permissionButton}
           onPress={() => requestPermission()}
@@ -215,26 +388,110 @@ export default function ScanScreen() {
     outputRange: [0, Math.max(camHeight - 4, 0)],
   });
 
-  const flashDisabled = scanning || facing === 'front';
+  const flashDisabled = scanning || facing === "front";
+
+  // --------------------------------------------------
+  // Scan screen
+  // --------------------------------------------------
 
   return (
     <View style={styles.container}>
       <StatusBar barStyle="dark-content" />
+
+      <Modal
+        visible={walkthroughVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => void finishWalkthrough()}
+        statusBarTranslucent
+      >
+        <View style={styles.walkthroughBackdrop}>
+          <View style={styles.walkthroughCard}>
+            <View style={styles.walkthroughIconCircle}>
+              <Ionicons
+                name={walkthroughSteps[walkthroughStep].icon}
+                size={34}
+                color={COLORS.navy}
+              />
+            </View>
+
+            <Text style={styles.walkthroughStepCount}>
+              STEP {walkthroughStep + 1} OF {walkthroughSteps.length}
+            </Text>
+            <Text style={styles.walkthroughTitle}>
+              {walkthroughSteps[walkthroughStep].title}
+            </Text>
+            <Text style={styles.walkthroughDescription}>
+              {walkthroughSteps[walkthroughStep].description}
+            </Text>
+
+            <View style={styles.walkthroughProgressRow}>
+              {walkthroughSteps.map((step, index) => (
+                <View
+                  key={step.title}
+                  style={[
+                    styles.walkthroughProgressDot,
+                    index === walkthroughStep && styles.walkthroughProgressDotActive,
+                  ]}
+                />
+              ))}
+            </View>
+
+            <View style={styles.walkthroughActions}>
+              <Pressable
+                onPress={() => void finishWalkthrough()}
+                style={styles.walkthroughTextButton}
+                accessibilityRole="button"
+              >
+                <Text style={styles.walkthroughTextButtonLabel}>Skip</Text>
+              </Pressable>
+
+              {walkthroughStep > 0 ? (
+                <Pressable
+                  onPress={goToPreviousWalkthroughStep}
+                  style={styles.walkthroughBackButton}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.walkthroughBackButtonLabel}>Back</Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                onPress={goToNextWalkthroughStep}
+                style={styles.walkthroughNextButton}
+                accessibilityRole="button"
+              >
+                <Text style={styles.walkthroughNextButtonLabel}>
+                  {walkthroughStep === walkthroughSteps.length - 1
+                    ? "Start scanning"
+                    : "Next"}
+                </Text>
+                <Ionicons
+                  name={walkthroughStep === walkthroughSteps.length - 1
+                    ? "checkmark"
+                    : "arrow-forward"}
+                  size={17}
+                  color={COLORS.white}
+                />
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <SafeAreaView style={styles.safeArea}>
         {/* Top bar */}
         <View style={styles.topBar}>
           <Pressable
             onPress={() => router.back()}
+            disabled={scanning}
             hitSlop={12}
             style={styles.backButton}
             accessibilityLabel="Go back"
           >
-            <Ionicons
-              name="chevron-back"
-              size={26}
-              color={COLORS.navy}
-            />
+            <Ionicons name="chevron-back" size={26} color={COLORS.navy} />
           </Pressable>
+
           <View style={styles.logoBadge}>
             <Image
               source={LOGO_ICON}
@@ -244,14 +501,14 @@ export default function ScanScreen() {
           </View>
         </View>
 
-        {/* Centered camera + controls */}
+        {/* Camera and controls */}
         <View style={styles.content}>
           <View style={styles.cameraWrapper} onLayout={onCameraLayout}>
             <CameraView
               ref={cameraRef}
               style={styles.camera}
               facing={facing}
-              enableTorch={flashOn && facing === 'back'}
+              enableTorch={flashOn && facing === "back"}
             />
 
             {scanning && (
@@ -259,20 +516,33 @@ export default function ScanScreen() {
                 <Animated.View
                   style={[
                     styles.scanLine,
-                    { transform: [{ translateY: lineTranslateY }] },
+                    {
+                      transform: [{ translateY: lineTranslateY }],
+                    },
                   ]}
                 />
+
                 <View style={styles.scanPill}>
-                  <ActivityIndicator
-                    size="small"
-                    color={COLORS.white}
-                  />
-                  <Text style={styles.scanPillText}>Scanning...</Text>
+                  <ActivityIndicator size="small" color={COLORS.white} />
+
+                  <Text style={styles.scanPillText}>Analyzing image...</Text>
                 </View>
               </View>
             )}
           </View>
 
+          <View style={styles.instructionCard}>
+            <Text style={styles.instructionTitle}>Tips for a better scan</Text>
+            <Text style={styles.instructionText}>
+              • Center only one e-waste item in the frame.{"\n"}
+              • Make sure the whole item is visible.{"\n"}
+              • Use good lighting and avoid shadows.{"\n"}
+              • Keep the camera steady and the item in focus.{"\n"}
+              • Use a plain background when possible.
+            </Text>
+          </View>
+
+          {/* Camera controls */}
           <View style={styles.controls}>
             <Pressable
               onPress={toggleFacing}
@@ -293,15 +563,13 @@ export default function ScanScreen() {
               style={({ pressed }) => [
                 styles.captureRing,
                 pressed && styles.capturePressed,
+                scanning && styles.disabled,
               ]}
               accessibilityLabel="Capture and scan"
             >
               <View style={styles.captureInner}>
                 {scanning && (
-                  <ActivityIndicator
-                    size="small"
-                    color={COLORS.navy}
-                  />
+                  <ActivityIndicator size="small" color={COLORS.navy} />
                 )}
               </View>
             </Pressable>
@@ -317,7 +585,7 @@ export default function ScanScreen() {
               accessibilityLabel="Toggle flash"
             >
               <Ionicons
-                name={flashOn ? 'flash' : 'flash-off-outline'}
+                name={flashOn ? "flash" : "flash-off-outline"}
                 size={26}
                 color={flashOn ? COLORS.white : COLORS.navy}
               />
@@ -329,76 +597,216 @@ export default function ScanScreen() {
   );
 }
 
+// --------------------------------------------------
+// Styles
+// --------------------------------------------------
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: COLORS.background,
   },
+
+  walkthroughBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(12, 18, 55, 0.62)",
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 24,
+  },
+
+  walkthroughCard: {
+    width: "100%",
+    maxWidth: 380,
+    backgroundColor: COLORS.white,
+    borderRadius: 24,
+    padding: 24,
+    alignItems: "center",
+    elevation: 12,
+    shadowColor: "#000000",
+    shadowOpacity: 0.22,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 8 },
+  },
+
+  walkthroughIconCircle: {
+    width: 68,
+    height: 68,
+    borderRadius: 34,
+    backgroundColor: COLORS.background,
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 16,
+  },
+
+  walkthroughStepCount: {
+    color: "#666A8A",
+    fontSize: 11,
+    fontWeight: "800",
+    letterSpacing: 1.2,
+    marginBottom: 8,
+  },
+
+  walkthroughTitle: {
+    color: COLORS.navy,
+    fontSize: 21,
+    fontWeight: "800",
+    textAlign: "center",
+    marginBottom: 10,
+  },
+
+  walkthroughDescription: {
+    color: "#454866",
+    fontSize: 14,
+    lineHeight: 21,
+    textAlign: "center",
+  },
+
+  walkthroughProgressRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    marginTop: 22,
+    marginBottom: 22,
+  },
+
+  walkthroughProgressDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: "#D5D9E7",
+  },
+
+  walkthroughProgressDotActive: {
+    width: 22,
+    backgroundColor: COLORS.navy,
+  },
+
+  walkthroughActions: {
+    width: "100%",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+
+  walkthroughTextButton: {
+    paddingVertical: 12,
+    paddingHorizontal: 4,
+  },
+
+  walkthroughTextButtonLabel: {
+    color: "#666A8A",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+
+  walkthroughBackButton: {
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+    backgroundColor: "#F0F2F8",
+  },
+
+  walkthroughBackButtonLabel: {
+    color: COLORS.navy,
+    fontSize: 14,
+    fontWeight: "700",
+  },
+
+  walkthroughNextButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    paddingVertical: 12,
+    paddingHorizontal: 15,
+    borderRadius: 12,
+    backgroundColor: COLORS.navy,
+  },
+
+  walkthroughNextButtonLabel: {
+    color: COLORS.white,
+    fontSize: 14,
+    fontWeight: "700",
+  },
+
   center: {
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
     paddingHorizontal: 40,
     gap: 20,
   },
+
   safeArea: {
     flex: 1,
     paddingHorizontal: 20,
   },
+
   topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
     marginTop: 8,
   },
+
   backButton: {
     width: 40,
     height: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
   },
+
   logoBadge: {
     width: 44,
     height: 44,
     borderRadius: 12,
     backgroundColor: COLORS.white,
-    overflow: 'hidden',
+    overflow: "hidden",
   },
+
   logoImage: {
     width: 44,
     height: 44,
   },
+
   content: {
     flex: 1,
-    justifyContent: 'center',
-    paddingBottom: 48,
+    justifyContent: "center",
+    paddingBottom: 32,
   },
+
   cameraWrapper: {
-    width: '100%',
+    width: "100%",
     aspectRatio: 0.85,
     borderRadius: 24,
-    overflow: 'hidden',
-    backgroundColor: '#000000',
+    overflow: "hidden",
+    backgroundColor: "#000000",
   },
+
   camera: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
   },
+
   scanOverlay: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
     backgroundColor: COLORS.scanTint,
-    alignItems: 'center',
-    justifyContent: 'flex-end',
+    alignItems: "center",
+    justifyContent: "flex-end",
     paddingBottom: 16,
   },
+
   scanLine: {
-    position: 'absolute',
+    position: "absolute",
     top: 0,
     left: 0,
     right: 0,
@@ -407,30 +815,60 @@ const styles = StyleSheet.create({
     shadowColor: COLORS.scanLine,
     shadowOpacity: 1,
     shadowRadius: 10,
-    shadowOffset: { width: 0, height: 0 },
+    shadowOffset: {
+      width: 0,
+      height: 0,
+    },
     elevation: 6,
   },
+
   scanPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    flexDirection: "row",
+    alignItems: "center",
     gap: 8,
     backgroundColor: COLORS.navy,
     paddingVertical: 8,
     paddingHorizontal: 16,
     borderRadius: 999,
   },
+
   scanPillText: {
     color: COLORS.white,
     fontSize: 14,
-    fontWeight: '600',
+    fontWeight: "600",
   },
+
+  instructionCard: {
+    marginTop: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 16,
+    backgroundColor: "rgba(255, 255, 255, 0.75)",
+  },
+
+  instructionTitle: {
+    color: COLORS.navy,
+    fontSize: 14,
+    fontWeight: "700",
+    textAlign: "center",
+    marginBottom: 6,
+  },
+
+  instructionText: {
+    color: COLORS.navy,
+    fontSize: 13,
+    lineHeight: 20,
+    textAlign: "left",
+  },
+
   controls: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 40,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 24,
     paddingHorizontal: 8,
   },
+
   captureRing: {
     width: 76,
     height: 76,
@@ -438,47 +876,55 @@ const styles = StyleSheet.create({
     borderWidth: 8,
     borderColor: COLORS.navy,
     backgroundColor: COLORS.white,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
   },
+
   captureInner: {
     flex: 1,
-    alignSelf: 'stretch',
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignSelf: "stretch",
+    alignItems: "center",
+    justifyContent: "center",
   },
+
   capturePressed: {
     transform: [{ scale: 0.94 }],
   },
+
   sideButton: {
     width: 52,
     height: 52,
     borderRadius: 26,
     backgroundColor: COLORS.white,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems: "center",
+    justifyContent: "center",
   },
+
   sideButtonActive: {
     backgroundColor: COLORS.navy,
   },
+
   disabled: {
     opacity: 0.4,
   },
+
   permissionText: {
     color: COLORS.navy,
     fontSize: 16,
-    textAlign: 'center',
+    textAlign: "center",
     lineHeight: 23,
   },
+
   permissionButton: {
     backgroundColor: COLORS.navy,
     paddingVertical: 12,
     paddingHorizontal: 32,
     borderRadius: 999,
   },
+
   permissionButtonText: {
     color: COLORS.white,
     fontSize: 15,
-    fontWeight: '700',
+    fontWeight: "700",
   },
 });
