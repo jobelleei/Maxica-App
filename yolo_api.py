@@ -7,7 +7,7 @@ from PIL import Image, UnidentifiedImageError
 from ultralytics import YOLO
 
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = BASE_DIR / "models" / "best2.pt"
+MODEL_PATH = BASE_DIR / "models" / "best3.pt"
 
 if not MODEL_PATH.is_file():
     raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
