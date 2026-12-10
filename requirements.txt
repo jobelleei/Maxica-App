@@ -1,0 +1,12 @@
+ultralytics
+torch
+torchvision
+roboflow
+scipy
+numpy
+pandas
+matplotlib
+Pillow
+fastapi
+uvicorn
+python-multipart
